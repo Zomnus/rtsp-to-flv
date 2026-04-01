@@ -1,0 +1,26 @@
+services:
+  rtsp-to-flv:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: rtsp-to-flv
+    ports:
+      - "0.0.0.0:3000:3000"    # API + 管理界面
+      - "0.0.0.0:1935:1935"    # RTMP 推流端口
+      - "0.0.0.0:8080:8080"    # HTTP-FLV 播放端口
+    volumes:
+      - ./web:/app/public:ro          # 前端静态文件（只读）
+      - stream-data:/app/data         # SQLite 数据库持久化
+      # 注意：docker.sock 挂载已移除。docker/stats 和 docker/system 接口通过 exec('docker ...') 调用，
+      # 不依赖 socket。如需通过 Docker API 直接管理容器，再启用：
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - PORT=3000
+      - DATA_DIR=/app/data
+      # 生产环境建议改为具体域名/IP，避免 CORS 全开
+      # - CORS_ORIGIN=http://your-server-ip:3000
+    restart: on-failure:3
+
+volumes:
+  stream-data:
+    driver: local
