@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RTSP 转 FLV 流媒体转换器</title>
+  <link rel="stylesheet" href="style.css">
+  <!-- flv.js -->
+  <script src="flv.min.js"></script>
+  <!-- Chart.js for charts -->
+  <script src="chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>RTSP 转 FLV 控制台</h1>
+      <p class="subtitle">统一管理流转发、容器监控与在线测试</p>
+    </header>
+
+    <!-- Docker 性能监控面板 -->
+    <div id="dockerMonitor" class="docker-monitor">
+      <div class="monitor-header">
+        <span class="monitor-title">🐳 Docker 性能监控</span>
+        <span class="monitor-status" id="monitorStatus">● 实时</span>
+      </div>
+      <div class="monitor-stats">
+        <!-- CPU -->
+        <div class="stat-card">
+          <div class="stat-icon">🔥</div>
+          <div class="stat-content">
+            <div class="stat-row">
+              <div class="stat-main">
+                <div class="stat-value" id="cpuValue">0%</div>
+                <div class="stat-label">容器 CPU</div>
+              </div>
+              <div class="stat-host">
+                <div class="host-value" id="hostCpuValue">0%</div>
+                <div class="host-label">宿主机</div>
+              </div>
+            </div>
+          </div>
+          <div class="stat-progress">
+            <div class="progress-bar" id="cpuBar" style="width: 0%"></div>
+          </div>
+        </div>
+        <!-- 内存 -->
+        <div class="stat-card">
+          <div class="stat-icon">💾</div>
+          <div class="stat-content">
+            <div class="stat-row">
+              <div class="stat-main">
+                <div class="stat-value" id="memValue">0%</div>
+                <div class="stat-label">容器内存</div>
+              </div>
+              <div class="stat-host">
+                <div class="host-value" id="hostMemValue">0%</div>
+                <div class="host-label">宿主机</div>
+              </div>
+            </div>
+          </div>
+          <div class="stat-progress">
+            <div class="progress-bar" id="memBar" style="width: 0%"></div>
+          </div>
+        </div>
+        <!-- 网络 I/O（容器） -->
+        <div class="stat-card">
+          <div class="stat-icon">📊</div>
+          <div class="stat-content">
+            <div class="stat-value" id="netValue">0 KB/s</div>
+            <div class="stat-label">容器网络 I/O</div>
+          </div>
+        </div>
+        <!-- 运行时间 -->
+        <div class="stat-card">
+          <div class="stat-icon">⏱️</div>
+          <div class="stat-content">
+            <div class="stat-row">
+              <div class="stat-main">
+                <div class="stat-value" id="uptimeValue">0h</div>
+                <div class="stat-label">容器运行</div>
+              </div>
+              <div class="stat-host">
+                <div class="host-value" id="hostUptimeValue">-</div>
+                <div class="host-label">宿主机</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="monitor-chart">
+        <canvas id="performanceChart"></canvas>
+      </div>
+    </div>
+
+    <main>
+      <!-- 添加新流 -->
+      <section class="card">
+        <div class="section-head section-head-collapsible">
+          <div>
+            <h2>添加新流</h2>
+            <p>保存后可直接纳入统一启停与状态监控。</p>
+          </div>
+          <button id="toggleAddPanel" class="btn btn-info btn-sm section-toggle" type="button" aria-expanded="false">
+            展开
+          </button>
+        </div>
+        <form id="addStreamForm" class="collapsed">
+          <div class="form-group">
+            <label for="streamName">流名称</label>
+            <input type="text" id="streamName" placeholder="例如: camera1" required>
+          </div>
+          <div class="form-group">
+            <label for="rtspUrl">RTSP 地址</label>
+            <input type="text" id="rtspUrl" placeholder="rtsp://192.168.1.100:554/stream" required>
+          </div>
+          <div class="form-group">
+            <label for="outputUrl">输出地址（自动生成）</label>
+            <input type="text" id="outputUrl" placeholder="自动生成" readonly>
+          </div>
+          <button type="submit" class="btn btn-primary">保存配置</button>
+        </form>
+      </section>
+
+      <!-- 流列表 -->
+      <section class="card">
+        <div class="section-head">
+          <h2>流列表</h2>
+          <p>支持单流操作、批量启停和失败状态追踪。</p>
+        </div>
+        <div id="streamSummary" class="stream-summary"></div>
+        <div class="stream-toolbar">
+          <div class="toolbar-search">
+            <label for="streamSearch">搜索流名称</label>
+            <input type="text" id="streamSearch" placeholder="输入流名称关键字">
+          </div>
+          <div class="toolbar-page-size">
+            <label for="pageSizeInput">每页显示</label>
+            <input type="number" id="pageSizeInput" min="1" max="50" step="1" value="3">
+          </div>
+        </div>
+        <!-- 批量操作栏 -->
+        <div id="selectActions" class="select-actions" style="display:none; margin-bottom:12px; align-items:center; gap:10px;">
+          <label class="select-all-label">
+            <input type="checkbox" id="selectAll">
+            全选
+          </label>
+          <span id="selectionHint" class="selection-hint">未选择任何流</span>
+          <button id="batchStart" class="btn btn-success btn-sm" disabled>一键启动</button>
+          <button id="batchStop" class="btn btn-danger btn-sm" disabled>一键停止</button>
+        </div>
+        <div id="streamList" class="stream-list">
+          <p class="empty-tip">暂无配置的流，请添加</p>
+        </div>
+        <div id="paginationFooter" class="pagination-footer"></div>
+      </section>
+
+      <!-- 测试播放 -->
+      <section class="card">
+        <div class="section-head">
+          <h2>测试播放</h2>
+          <p>用于快速校验 HTTP-FLV 是否可拉流、可播放。</p>
+        </div>
+        <div class="test-toolbar">
+          <button id="genTestBtn" class="btn btn-info">生成测试流</button>
+          <input type="text" id="testStreamName" value="teststream" style="width:120px; margin-left:10px;">
+        </div>
+        <div class="test-player">
+          <input type="text" id="testUrl" placeholder="输入 FLV 地址进行测试...">
+          <button id="testPlayBtn" class="btn btn-success">播放</button>
+          <button id="testStopBtn" class="btn btn-danger" style="display:none;">停止</button>
+        </div>
+        <div class="video-container">
+          <video id="testVideo" controls></video>
+          <div id="playerStatus" class="status"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p>Powered by Node.js + FFmpeg + node-media-server</p>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

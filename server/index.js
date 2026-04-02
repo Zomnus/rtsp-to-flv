@@ -8,6 +8,7 @@ const path = require('path');
 const os = require('os');
 const NodeMediaServer = require('node-media-server');
 const Database = require('better-sqlite3');
+const { createStreamMonitor } = require('./stream-monitor');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -52,8 +53,9 @@ try { db.exec("ALTER TABLE streams ADD COLUMN retries INTEGER NOT NULL DEFAULT 0
 try { db.exec("ALTER TABLE streams ADD COLUMN last_error TEXT"); } catch (_) {}
 
 const stmts = {
-  getAll:     db.prepare('SELECT * FROM streams ORDER BY created_at ASC'),
+  getAll:     db.prepare('SELECT * FROM streams ORDER BY created_at DESC'),
   getById:    db.prepare('SELECT * FROM streams WHERE id = ?'),
+  getByName:  db.prepare('SELECT * FROM streams WHERE name = ?'),
   insert:     db.prepare('INSERT INTO streams (id,name,rtsp_url,output_url,running,retries) VALUES (@id,@name,@rtsp_url,@output_url,0,0)'),
   deleteById: db.prepare('DELETE FROM streams WHERE id = ?'),
   setRunning: db.prepare('UPDATE streams SET running=?, retries=?, last_error=? WHERE id=?'),
@@ -66,75 +68,17 @@ stmts.clearAll.run();
 // ─── 配置 ──────────────────────────────────────────────────────────────────
 const MAX_RETRIES      = parseInt(process.env.MAX_RETRIES, 10)      || 3;
 const RETRY_DELAY_MS   = parseInt(process.env.RETRY_DELAY_MS, 10)    || 5000;
-const MONITOR_INTERVAL  = parseInt(process.env.MONITOR_INTERVAL, 10) || 120; // 秒
+const MONITOR_INTERVAL  = parseInt(process.env.MONITOR_INTERVAL, 10) || 10; // 秒
+const STREAM_PROGRESS_TIMEOUT_MS = parseInt(process.env.STREAM_PROGRESS_TIMEOUT_MS, 10) || 20000;
+const STREAM_STARTUP_GRACE_MS = parseInt(process.env.STREAM_STARTUP_GRACE_MS, 10) || 15000;
+const STREAM_PROBE_TIMEOUT_MS = parseInt(process.env.STREAM_PROBE_TIMEOUT_MS, 10) || 6000;
 
 console.log(`⚙️  最大重试次数: ${MAX_RETRIES}`);
 console.log(`⚙️  重试间隔: ${RETRY_DELAY_MS}ms`);
 console.log(`⚙️  监控周期: ${MONITOR_INTERVAL}s`);
+console.log(`⚙️  流监控超时: ${STREAM_PROGRESS_TIMEOUT_MS}ms / 启动宽限 ${STREAM_STARTUP_GRACE_MS}ms`);
 
-// ─── 进程管理 ──────────────────────────────────────────────────────────────
-// Fix #2: 拆分为两个 Map，避免"等待重试"和"进程运行中"状态混淆
-// activeProcesses: Map<id, { process, retries, startTime, name, rtsp_url }>  — 仅存真正运行的 ffmpeg 进程
-// pendingRetries:  Map<id, { timer, retries, name, rtsp_url }>               — 仅存等待重试的 timer
-const activeProcesses = new Map();
-const pendingRetries  = new Map();
-
-// Fix #10: 限制 probeStream 并发数（避免同时启动过多 ffprobe）
-const MAX_PROBE_CONCURRENT = 5;
-const probingQueue = [];
-let probingNow = 0;
-
-function scheduleProbe(job) {
-  if (probingNow < MAX_PROBE_CONCURRENT) {
-    probingNow++;
-    doProbe(job);
-  } else {
-    probingQueue.push(job);
-  }
-}
-
-function doProbe(job) {
-  const { id, name, rtspUrl, retries } = job;
-  const ffprobe = spawn('ffprobe', [
-    '-v','error','-rtsp_transport','tcp',
-    '-show_entries','stream=codec_name','-of','json',
-    '-timeout', '5000000',  // 5s
-    rtspUrl
-  ]);
-  let finished = false;
-  const timer = setTimeout(() => {
-    if (!finished) { ffprobe.kill(); finished = true; finishProbe(job, null, '探测超时'); }
-  }, 6000);
-  ffprobe.on('close', code => {
-    clearTimeout(timer);
-    if (finished) return;
-    finished = true;
-    finishProbe(job, code, null);
-  });
-  ffprobe.on('error', () => {
-    clearTimeout(timer);
-    if (!finished) { finished = true; finishProbe(job, null, 'ffprobe 错误'); }
-  });
-}
-
-function finishProbe(job, code, errorMsg) {
-  const { id, name, rtspUrl } = job;
-  probingNow--;
-  // 消费队列
-  if (probingQueue.length > 0) {
-    const next = probingQueue.shift();
-    setImmediate(() => doProbe(next));
-  }
-  if (code === 0) {
-    stmts.setRunning.run(1, 0, null, id);
-    if (!activeProcesses.has(id)) {
-      console.warn(`[${name}] 流可读但无 ffmpeg 进程，重新拉起`);
-      startFfmpeg({ id, name, rtsp_url: rtspUrl }, 0);
-    }
-  } else {
-    markStopped(id, name, job.retries, errorMsg || `探测失败 (exit ${code})`);
-  }
-}
+const testStreamProcesses = new Map();
 
 // ─── NMS ──────────────────────────────────────────────────────────────────
 const nms = new NodeMediaServer({
@@ -167,172 +111,68 @@ function execAsync(cmd, timeoutMs = 5000) {
   });
 }
 
+async function readFirstFile(paths, timeoutMs = 1000) {
+  for (const file of paths) {
+    try {
+      const value = await execAsync(`cat ${file} 2>/dev/null`, timeoutMs);
+      if (value) return value.trim();
+    } catch (_) {}
+  }
+  return '';
+}
+
+function clampPercent(value) {
+  if (!Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(100, value));
+}
+
+function maskStreamUrl(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username) parsed.username = '***';
+    if (parsed.password) parsed.password = '***';
+    return parsed.toString();
+  } catch (_) {
+    return rawUrl.replace(/\/\/([^/@:]+)(?::[^@]*)?@/, '//***:***@');
+  }
+}
+
 // ─── ffmpeg ────────────────────────────────────────────────────────────────
 function startFfmpeg(row, retries = 0) {
   const { id, name, rtsp_url } = row;
 
-  // 清理旧进程
-  if (activeProcesses.has(id)) {
-    const old = activeProcesses.get(id);
-    try { old.process.kill('SIGTERM'); } catch (_) {}
-    activeProcesses.delete(id);
-  }
-  // Fix #2: 同时清理待重试 timer
-  if (pendingRetries.has(id)) {
-    const pending = pendingRetries.get(id);
-    if (pending.timer) clearTimeout(pending.timer);
-    pendingRetries.delete(id);
-  }
-
-  console.log(`[${name}] 启动 ffmpeg (重试: ${retries}/${MAX_RETRIES})`);
+  console.log(`[${name}] 启动 ffmpeg (重试: ${retries}/${MAX_RETRIES}) 输入: ${maskStreamUrl(rtsp_url)}`);
 
   const ffmpeg = spawn('ffmpeg', [
-    '-rtsp_transport','tcp','-i',rtsp_url,
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel', 'info',
+    '-rtsp_transport','tcp',
+    '-i',rtsp_url,
+    '-stats_period','5',
     '-c:v','libx264','-preset','ultrafast','-tune','zerolatency',
     '-c:a','aac','-b:a','128k','-b:v','1000k','-g','30',
     '-f','flv',`rtmp://localhost:1935/live/${name}`
   ]);
-
-  const entry = { process: ffmpeg, retries, startTime: Date.now(), name, rtsp_url };
-  activeProcesses.set(id, entry);
-
-  ffmpeg.stderr.on('data', d => {
-    const msg = d.toString();
-    if (msg.includes('Input #0')) console.log(`[${name}] ✅ RTSP 连接成功`);
-    if (msg.includes('Connection refused') || msg.includes('Connection timed out') || msg.includes('No route to host')) {
-      console.error(`[${name}] ❌ RTSP 连接失败`);
-    }
-  });
-
-  ffmpeg.on('error', err => {
-    console.error(`[${name}] ffmpeg 错误:`, err.message);
-    onProcessExit(id, name, rtsp_url, 1, null);
-  });
-
-  ffmpeg.on('close', (code, signal) => {
-    if (signal === 'SIGTERM' || signal === 'SIGKILL') {
-      // 主动 kill，不重试
-      activeProcesses.delete(id);
-      stmts.setRunning.run(0, retries, null, id);
-      return;
-    }
-    onProcessExit(id, name, rtsp_url, code, signal);
-  });
+  streamMonitor.trackProcess({ id, name, rtspUrl: rtsp_url, process: ffmpeg, retries });
 }
 
-/**
- * ffmpeg 非正常退出时的处理（由监控服务决定是否重试）
- */
-function onProcessExit(id, name, rtsp_url, code, signal) {
-  activeProcesses.delete(id);
-
-  // Fix #3: 从 DB 拿最新 retries（可能已被监控修改）；校验流是否存在
-  const row = stmts.getById.get(id);
-  const currentRetries = row?.retries ?? 0;
-  // 优先用 DB 里的 rtsp_url（权威），fallback 到入参
-  const finalRtspUrl = row?.rtsp_url || rtsp_url;
-
-  if (currentRetries >= MAX_RETRIES) {
-    console.warn(`[${name}] 已达最大重试次数 (${MAX_RETRIES})，停止重连`);
-    stmts.setRunning.run(0, currentRetries, `已达最大重试次数 (${MAX_RETRIES})`, id);
-    return;
-  }
-
-  const nextRetries = currentRetries + 1;
-  const delay = Math.round(RETRY_DELAY_MS * Math.pow(1.5, currentRetries));
-
-  console.log(`[${name}] ${(delay/1000).toFixed(1)}s 后重试 (第${nextRetries}次)`);
-
-  // 更新重试状态到数据库
-  stmts.setRunning.run(0, nextRetries, `重试中 (${nextRetries}/${MAX_RETRIES})`, id);
-
-  const timer = setTimeout(() => {
-    // 再次检查进程状态（可能已被手动启动/停止）
-    if (activeProcesses.has(id) || pendingRetries.has(id) === false) {
-      // 如果已有真实进程在跑，或 pending 已被清除（手动停止），则跳过
-    }
-    pendingRetries.delete(id);
-    if (!activeProcesses.has(id)) {
-      // Fix #3: 使用权威 rtsp_url（优先 DB，其次入参）
-      startFfmpeg({ id, name, rtsp_url: finalRtspUrl }, nextRetries);
-    }
-  }, delay);
-
-  // Fix #2: timer 写入 pendingRetries，activeProcesses 只存真实进程
-  pendingRetries.set(id, { timer, retries: nextRetries, name, rtsp_url: finalRtspUrl });
-}
-
-// ─── 监控服务 ──────────────────────────────────────────────────────────────
-/**
- * 定期检查所有流的状态：
- * - 进程意外退出 → 重试（由 onProcessExit 处理，这里做兜底）
- * - 进程实际在运行但 DB 未更新 → 修正状态
- * - 超过重试上限仍失败 → 记录错误
- */
-let monitorTimer = null;
-
-function startMonitor() {
-  if (monitorTimer) return;
-  console.log(`🔄 流监控服务已启动（每 ${MONITOR_INTERVAL}s 检查一次）`);
-  checkAllStreams();
-  monitorTimer = setInterval(checkAllStreams, MONITOR_INTERVAL * 1000);
-}
-
-function stopMonitor() {
-  if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
-}
-
-function checkAllStreams() {
-  const rows = stmts.getAll.all();
-
-  rows.forEach(row => {
-    const isActive = activeProcesses.has(row.id);
-
-    // 进程在运行，但 DB 未标记
-    if (isActive && !row.running) {
-      stmts.setRunning.run(1, row.retries, null, row.id);
-      console.log(`[${row.name}] ✅ 进程运行中，修正 DB 状态`);
-    }
-
-    // Fix #10: 进程已退出但 DB 仍标记运行 → 限流探测（最多并发 5 个 ffprobe）
-    if (!isActive && row.running) {
-      scheduleProbe({ id: row.id, name: row.name, rtspUrl: row.rtsp_url, retries: row.retries });
-    }
-  });
-}
-
-function markStopped(id, name, retries, errorMsg) {
-  // Fix #3: 提前取 row，减少重复查询；校验 rtsp_url 有效后再决定是否重试
-  const row = stmts.getById.get(id);
-  const currentRetries = row?.retries ?? retries;
-  const rtspUrl = row?.rtsp_url;
-
-  if (currentRetries >= MAX_RETRIES) {
-    console.warn(`[${name}] 停止重试: ${errorMsg}`);
-    stmts.setRunning.run(0, currentRetries, errorMsg, id);
-    return;
-  }
-
-  // Fix #3: rtsp_url 无效时不重试（配置可能被删）
-  if (!rtspUrl) {
-    console.warn(`[${name}] 流配置已不存在或 rtsp_url 为空，停止重试`);
-    stmts.setRunning.run(0, currentRetries, '流配置无效', id);
-    return;
-  }
-
-  // 由监控触发一次重试
-  const nextRetries = currentRetries + 1;
-  const delay = Math.round(RETRY_DELAY_MS * Math.pow(1.5, currentRetries));
-  console.log(`[${name}] 监控检测到中断，${(delay/1000).toFixed(1)}s 后重试 (${nextRetries}/${MAX_RETRIES})`);
-  stmts.setRunning.run(0, nextRetries, `重试中 (${nextRetries}/${MAX_RETRIES})`, id);
-
-  setTimeout(() => {
-    // Fix #2 #3: 检查真实进程是否存在，以及 pending 是否已被取消
-    if (!activeProcesses.has(id)) {
-      startFfmpeg({ id, name, rtsp_url: rtspUrl }, nextRetries);
-    }
-  }, delay);
-}
+const streamMonitor = createStreamMonitor({
+  spawn,
+  logger: console,
+  maxRetries: MAX_RETRIES,
+  retryDelayMs: RETRY_DELAY_MS,
+  monitorIntervalMs: MONITOR_INTERVAL * 1000,
+  startupGraceMs: STREAM_STARTUP_GRACE_MS,
+  progressTimeoutMs: STREAM_PROGRESS_TIMEOUT_MS,
+  probeTimeoutMs: STREAM_PROBE_TIMEOUT_MS,
+  getStreamById: id => stmts.getById.get(id),
+  updateState: ({ id, running, retries, lastError }) => {
+    stmts.setRunning.run(running, retries, lastError, id);
+  },
+  restartStream: (row, retries) => startFfmpeg(row, retries)
+});
 
 // ─── 流管理 API ─────────────────────────────────────────────────────────────
 
@@ -368,6 +208,9 @@ app.post('/api/streams', (req, res) => {
   try {
     const { name, rtspUrl, outputUrl } = req.body;
     if (!name || !rtspUrl) return res.status(400).json({ success: false, error: '请填写流名称和 RTSP 地址' });
+    // 验证流名称唯一性
+    const existing = stmts.getByName.get(name);
+    if (existing) return res.status(400).json({ success: false, error: '流名称已存在' });
     const id = crypto.randomUUID();   // Fix #6: 避免 Date.now() 并发碰撞
     const host = req.headers.host?.split(':')[0] || 'localhost';
     const finalUrl = outputUrl || `http://${host}:8080/live/${name}.flv`;
@@ -379,17 +222,7 @@ app.post('/api/streams', (req, res) => {
 app.delete('/api/streams/:id', (req, res) => {
   try {
     const { id } = req.params;
-    // Fix #2: 同时清理真实进程和待重试 timer
-    const entry = activeProcesses.get(id);
-    if (entry) {
-      try { entry.process?.kill('SIGTERM'); } catch (_) {}
-      activeProcesses.delete(id);
-    }
-    const pending = pendingRetries.get(id);
-    if (pending) {
-      if (pending.timer) clearTimeout(pending.timer);
-      pendingRetries.delete(id);
-    }
+    streamMonitor.stop(id, { resetState: true, error: null });
     stmts.deleteById.run(id);
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -402,18 +235,27 @@ app.post('/api/streams/batch/start', (req, res) => {
     const rows = stmts.getAll.all();
     let targetIds;
 
-    if (Array.isArray(ids) && ids.length > 0) {
-      // 有 ID：只启动这些中未运行的
-      const idSet = new Set(ids);
-      targetIds = rows.filter(r => idSet.has(r.id) && !r.running).map(r => r.id);
+    if (Array.isArray(ids)) {
+      // Fix #13: 检查IDs数组是否为空 - 如果为空则不执行任何操作
+      if (ids.length === 0) {
+        targetIds = [];
+      } else {
+        // 只启动这些ID中未运行、未重试中的流
+        const idSet = new Set(ids);
+        targetIds = rows.filter(r => idSet.has(r.id) && !streamMonitor.isBusy(r.id, r)).map(r => r.id);
+      }
     } else {
-      // 无 ID：启动所有未运行的
-      targetIds = rows.filter(r => !r.running).map(r => r.id);
+      // 旧版本兼容：如果没有IDs字段，则不执行操作（而不是启动所有）
+      targetIds = [];
     }
 
     targetIds.forEach(id => {
       const row = stmts.getById.get(id);
-      if (row) { stmts.setRunning.run(1, 0, null, id); startFfmpeg(row, 0); }
+      if (row) {
+        streamMonitor.prepareStart(id);
+        stmts.setRunning.run(1, 0, null, id);
+        startFfmpeg(row, 0);
+      }
     });
 
     res.json({ success: true, started: targetIds.length, ids: targetIds });
@@ -426,27 +268,22 @@ app.post('/api/streams/batch/stop', (req, res) => {
     const rows = stmts.getAll.all();
     let targetIds;
 
-    if (Array.isArray(ids) && ids.length > 0) {
-      const idSet = new Set(ids);
-      targetIds = rows.filter(r => idSet.has(r.id) && r.running).map(r => r.id);
+    if (Array.isArray(ids)) {
+      // Fix #13: 检查IDs数组是否为空 - 如果为空则不执行任何操作
+      if (ids.length === 0) {
+        targetIds = [];
+      } else {
+        // 关闭这些ID中正在运行或等待重试的流
+        const idSet = new Set(ids);
+        targetIds = rows.filter(r => idSet.has(r.id) && streamMonitor.isBusy(r.id, r)).map(r => r.id);
+      }
     } else {
-      targetIds = rows.filter(r => r.running).map(r => r.id);
+      // 旧版本兼容：如果没有IDs字段，则不执行操作（而不是关闭所有）
+      targetIds = [];
     }
 
     targetIds.forEach(id => {
-      // Fix #2: 同时清理真实进程和待重试 timer
-      const entry = activeProcesses.get(id);
-      if (entry) {
-        try { entry.process?.kill('SIGTERM'); } catch (_) {}
-        activeProcesses.delete(id);
-      }
-      const pending = pendingRetries.get(id);
-      if (pending) {
-        if (pending.timer) clearTimeout(pending.timer);
-        pendingRetries.delete(id);
-      }
-      const row = stmts.getById.get(id);
-      stmts.setRunning.run(0, row?.retries ?? 0, null, id);
+      streamMonitor.stop(id, { resetState: true, error: null });
     });
 
     res.json({ success: true, stopped: targetIds.length, ids: targetIds });
@@ -458,6 +295,10 @@ app.post('/api/streams/:id/start', (req, res) => {
   try {
     const row = stmts.getById.get(req.params.id);
     if (!row) return res.status(404).json({ success: false, error: '流配置不存在' });
+    if (streamMonitor.isBusy(row.id, row)) {
+      return res.json({ success: true, message: '流已在运行或正在重试', playUrl: row.output_url, alreadyRunning: true });
+    }
+    streamMonitor.prepareStart(row.id);
     stmts.setRunning.run(1, 0, null, row.id);
     startFfmpeg(row, 0);
     res.json({ success: true, message: '流转换已启动', playUrl: row.output_url });
@@ -467,19 +308,7 @@ app.post('/api/streams/:id/start', (req, res) => {
 app.post('/api/streams/:id/stop', (req, res) => {
   try {
     const { id } = req.params;
-    // Fix #2: 同时清理真实进程和待重试 timer
-    const entry = activeProcesses.get(id);
-    if (entry) {
-      try { entry.process?.kill('SIGTERM'); } catch (_) {}
-      activeProcesses.delete(id);
-    }
-    const pending = pendingRetries.get(id);
-    if (pending) {
-      if (pending.timer) clearTimeout(pending.timer);
-      pendingRetries.delete(id);
-    }
-    const row = stmts.getById.get(id);
-    stmts.setRunning.run(0, row?.retries ?? 0, null, id);
+    streamMonitor.stop(id, { resetState: true, error: null });
     res.json({ success: true, message: '流已停止' });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
@@ -529,16 +358,10 @@ app.post('/api/test-stream/start', (req, res) => {
     const { name } = req.body;
     if (!name) return res.status(400).json({ success: false, error: '请提供流名称' });
     const testId = `test-${name}`;
-    if (activeProcesses.has(testId)) {
-      const e = activeProcesses.get(testId);
+    if (testStreamProcesses.has(testId)) {
+      const e = testStreamProcesses.get(testId);
       try { e.process?.kill(); } catch (_) {}
-      activeProcesses.delete(testId);
-    }
-    // Fix #2: 同时清理待重试 timer（测试流也可能触发重试）
-    if (pendingRetries.has(testId)) {
-      const p = pendingRetries.get(testId);
-      if (p.timer) clearTimeout(p.timer);
-      pendingRetries.delete(testId);
+      testStreamProcesses.delete(testId);
     }
     const ffmpeg = spawn('ffmpeg', [
       '-re','-f','lavfi','-i','testsrc=duration=3600:size=1280x720:rate=30',
@@ -547,9 +370,9 @@ app.post('/api/test-stream/start', (req, res) => {
       '-c:a','aac','-b:a','128k','-b:v','1500k','-g','30',
       '-f','flv',`rtmp://localhost:1935/live/${name}`
     ]);
-    ffmpeg.on('error', err => { console.error(`[test-${name}] 失败:`, err.message); activeProcesses.delete(testId); });
-    ffmpeg.on('close', () => { activeProcesses.delete(testId); });
-    activeProcesses.set(testId, { process: ffmpeg, retries: 0, startTime: Date.now(), name, rtsp_url: name });
+    ffmpeg.on('error', err => { console.error(`[test-${name}] 失败:`, err.message); testStreamProcesses.delete(testId); });
+    ffmpeg.on('close', () => { testStreamProcesses.delete(testId); });
+    testStreamProcesses.set(testId, { process: ffmpeg, startedAt: Date.now(), name });
     const host = req.headers.host?.split(':')[0] || 'localhost';
     res.json({ success: true, message: '测试流已启动', playUrl: `http://${host}:8080/live/${name}.flv` });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -560,66 +383,119 @@ app.post('/api/test-stream/stop', (req, res) => {
     const { name } = req.body;
     if (!name) return res.status(400).json({ success: false, error: '请提供流名称' });
     const testId = `test-${name}`;
-    // Fix #2: 同时清理真实进程和待重试 timer
-    const e = activeProcesses.get(testId);
-    if (e) { try { e.process?.kill('SIGTERM'); } catch (_) {} activeProcesses.delete(testId); }
-    const p = pendingRetries.get(testId);
-    if (p) { if (p.timer) clearTimeout(p.timer); pendingRetries.delete(testId); }
+    const e = testStreamProcesses.get(testId);
+    if (e) { try { e.process?.kill('SIGTERM'); } catch (_) {} testStreamProcesses.delete(testId); }
     res.json({ success: true, message: '测试流已停止' });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 // ─── Docker 监控 API ────────────────────────────────────────────────────────
 let lastNetSample  = null;
-
-// Fix #5: 容器 CPU 采样改为后台定时，避免每次 API 请求阻塞 500ms
-let lastCpuSample  = null;   // { total, idle, _ts }
-let cpuSampleCache = null;   // { hostCpu, containerCpu, _ts }  — 后台更新，API 直接读
+let cpuSampleCache = null;
 let cpuSamplerTimer = null;
+let hostCpuSample = null;
+let containerCpuSample = null;
+
+async function readContainerCpuUsageNs() {
+  const usageUsec = await readFirstFile(['/sys/fs/cgroup/cpu.stat']);
+  if (usageUsec) {
+    const match = usageUsec.match(/usage_usec\s+(\d+)/);
+    if (match) return parseInt(match[1], 10) * 1000;
+  }
+
+  const usageNs = await readFirstFile(['/sys/fs/cgroup/cpuacct/cpuacct.usage']);
+  if (usageNs) return parseInt(usageNs, 10) || 0;
+
+  return 0;
+}
+
+async function readContainerMemoryStats(hostTotalMem) {
+  const usageStr = await readFirstFile([
+    '/sys/fs/cgroup/memory.current',
+    '/sys/fs/cgroup/memory/memory.usage_in_bytes'
+  ]);
+  const limitStr = await readFirstFile([
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes'
+  ]);
+
+  const used = parseInt(usageStr, 10) || 0;
+  let total = parseInt(limitStr, 10) || 0;
+  const unlimited = limitStr === 'max' || total <= 0 || total > hostTotalMem * 16;
+  if (unlimited) total = hostTotalMem;
+
+  return { used, total };
+}
+
+async function readContainerNetSample() {
+  const raw = await execAsync("cat /proc/net/dev 2>/dev/null", 3000);
+  if (!raw) return null;
+
+  const line = raw.split('\n')
+    .slice(2)
+    .map(item => item.trim())
+    .find(item => item && !item.startsWith('lo:'));
+
+  if (!line) return null;
+
+  const normalized = line.replace(':', ' ').trim().split(/\s+/);
+  return {
+    rx: parseInt(normalized[1], 10) || 0,
+    tx: parseInt(normalized[9], 10) || 0,
+    ts: Date.now()
+  };
+}
+
+async function readContainerUptimeSec() {
+  try {
+    const [stat1, hzRaw] = await Promise.all([
+      execAsync('cat /proc/1/stat 2>/dev/null', 2000),
+      execAsync('getconf CLK_TCK 2>/dev/null || echo 100', 1000)
+    ]);
+    if (!stat1) return null;
+    const tokens = stat1.slice(stat1.lastIndexOf(')') + 2).split(/\s+/);
+    const startJiffies = parseInt(tokens[19], 10);
+    const hz = parseInt(hzRaw, 10) || 100;
+    if (!Number.isFinite(startJiffies)) return null;
+    return Math.max(0, Math.round(os.uptime() - startJiffies / hz));
+  } catch (_) {
+    return null;
+  }
+}
 
 function startCpuSampler() {
   if (cpuSamplerTimer) return;
   async function sampleOnce() {
     try {
-      const [s1, s2] = await Promise.all([
-        execAsync("cat /proc/stat 2>/dev/null | head -1", 1000),
-        execAsync("cat /proc/1/stat 2>/dev/null", 1000)
-      ]);
+      const s1 = await execAsync("cat /proc/stat 2>/dev/null | head -1", 1000);
       let hostCpu = null, containerCpu = null;
 
-      // 宿主机 CPU
-      const m1 = s1 && s1.match(/cpu\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
-      if (m1 && lastCpuSample) {
-        const curTotal = [m1[1],m1[2],m1[3],m1[4]].map(Number).reduce((a,b)=>a+b,0);
-        const curIdle  = parseInt(m1[4],10);
-        const dt = (Date.now() - lastCpuSample._ts) / 1000;
-        if (dt > 0) {
-          const dT = curTotal - lastCpuSample.total;
-          const dI = curIdle  - lastCpuSample.idle;
-          if (dT > 0) hostCpu = Math.round((1 - dI/dT)*1000)/10;
+      const now = Date.now();
+      const cpuParts = s1 && s1.trim().split(/\s+/).slice(1).map(Number);
+      if (cpuParts && cpuParts.length >= 4) {
+        const idle = (cpuParts[3] || 0) + (cpuParts[4] || 0);
+        const total = cpuParts.reduce((sum, item) => sum + item, 0);
+        if (hostCpuSample) {
+          const deltaTotal = total - hostCpuSample.total;
+          const deltaIdle = idle - hostCpuSample.idle;
+          if (deltaTotal > 0) {
+            hostCpu = clampPercent((1 - deltaIdle / deltaTotal) * 100);
+          }
         }
+        hostCpuSample = { total, idle, ts: now };
       }
-      if (m1) lastCpuSample = { total: [m1[1],m1[2],m1[3],m1[4]].map(Number).reduce((a,b)=>a+b,0), idle: parseInt(m1[4],10), _ts: Date.now() };
 
-      // 容器 CPU（两次 /proc/stat 采样）
-      const m2 = s2 && s2.match(/\)\s+(.+)$/);
-      if (m2 && lastCpuSample && lastCpuSample._containerIdle != null) {
-        const tokens2 = s2.slice(s2.lastIndexOf(')') + 2).split(/\s+/);
-        const jiffies2 = parseInt(tokens2[19], 10);
-        const hz2 = parseInt(await execAsync('getconf CLK_TCK 2>/dev/null || echo 100', 500)) || 100;
-        const ct2 = Math.round(jiffies2 / hz2);
-        if (ct2 > 0 && lastCpuSample._containerUptime != null) {
-          const dt2 = (Date.now() - lastCpuSample._ts) / 1000;
-          if (dt2 > 0) containerCpu = Math.round(Math.abs(ct2 - lastCpuSample._containerUptime) / dt2 * 100 * 10) / 10;
-          // 仅当容器 CPU 明显高于进程本身时才保留（排除 node 进程自身采样误差）
-          if (containerCpu !== null && containerCpu > 500) containerCpu = null;
+      const usageNs = await readContainerCpuUsageNs();
+      if (usageNs > 0) {
+        if (containerCpuSample) {
+          const deltaUsageNs = usageNs - containerCpuSample.usageNs;
+          const deltaWallNs = (now - containerCpuSample.ts) * 1e6;
+          if (deltaUsageNs >= 0 && deltaWallNs > 0) {
+            const cpuCount = os.cpus().length || 1;
+            containerCpu = clampPercent(deltaUsageNs / deltaWallNs / cpuCount * 100);
+          }
         }
-        lastCpuSample._containerUptime = ct2;
-      } else if (m2) {
-        const tokens2 = s2.slice(s2.lastIndexOf(')') + 2).split(/\s+/);
-        const jiffies2 = parseInt(tokens2[19], 10);
-        const hz2 = parseInt(await execAsync('getconf CLK_TCK 2>/dev/null || echo 100', 500)) || 100;
-        lastCpuSample._containerUptime = Math.round(jiffies2 / hz2);
+        containerCpuSample = { usageNs, ts: now };
       }
 
       cpuSampleCache = { hostCpu, containerCpu, _ts: Date.now() };
@@ -643,56 +519,28 @@ function calcNetRate(cur, last) {
 
 app.get('/api/docker/stats', async (req, res) => {
   try {
-    // ── 容器启动时间（/proc/1/stat starttime）───────────────────────
-    let containerUptimeSec = null;
-    try {
-      const stat1 = await execAsync('cat /proc/1/stat 2>/dev/null', 2000);
-      if (stat1) {
-        const lastParen = stat1.lastIndexOf(')');
-        const tokens = stat1.slice(lastParen + 2).split(/\s+/);
-        const jiffies = parseInt(tokens[19], 10);
-        if (!isNaN(jiffies)) {
-          const hz = parseInt(await execAsync('getconf CLK_TCK 2>/dev/null || echo 100', 1000)) || 100;
-          containerUptimeSec = Math.round(jiffies / hz);
-        }
-      }
-    } catch (_) {}
-
-    // ── 容器内存（/proc/meminfo）────────────────────────────────────
-    let cMemUsed = 0, cMemTotal = 0;
-    try {
-      const meminfo = await execAsync('cat /proc/meminfo 2>/dev/null', 2000);
-      if (meminfo) {
-        const tm = meminfo.match(/MemTotal:\s+(\d+)/);
-        const am = meminfo.match(/MemAvailable:\s+(\d+)/);
-        if (tm) cMemTotal = parseInt(tm[1]) * 1024;
-        if (am) cMemUsed = Math.max(0, cMemTotal - parseInt(am[1]) * 1024);
-      }
-    } catch (_) {}
-
-    // ── 容器网络 I/O ───────────────────────────────────────────────
-    let netIO = 'N/A';
-    try {
-      const raw = await execAsync("cat /proc/net/dev 2>/dev/null | grep -E 'eth0|ens' | head -1", 3000);
-      if (raw) {
-        const parts = raw.trim().split(/\s+/);
-        const cur = { rx: parseInt(parts[1])||0, tx: parseInt(parts[9])||0, ts: Date.now() };
-        netIO = calcNetRate(cur, lastNetSample);
-        lastNetSample = cur;
-      }
-    } catch (_) {}
-
-    // ── 宿主机内存 ──────────────────────────────────────────────────
     const totalMem = os.totalmem(), freeMem = os.freemem();
     const usedMem  = totalMem - freeMem;
     const hostMemPct = Math.round(usedMem/totalMem*1000)/10;
+    const containerUptimeSec = await readContainerUptimeSec();
+    const { used: cMemUsed, total: cMemTotal } = await readContainerMemoryStats(totalMem);
+
+    let netIO = 'N/A';
+    try {
+      const curNet = await readContainerNetSample();
+      if (curNet) {
+        netIO = calcNetRate(curNet, lastNetSample);
+        lastNetSample = curNet;
+      }
+    } catch (_) {}
 
     // ── Fix #5: 宿主机 / 容器 CPU 直接读后台缓存，无阻塞 ──────────
     const cache = cpuSampleCache || {};
     const hostCpu = cache.hostCpu != null ? cache.hostCpu : 0;
     const containerCpuPct = cache.containerCpu != null ? cache.containerCpu : null;
 
-    const cMemPct = cMemTotal > 0 ? Math.round(cMemUsed/cMemTotal*1000)/10 : hostMemPct;
+    // Fix #8: 区分容器内存占比和宿主机内存占比（cgroup不可用时返回N/A而非混淆）
+    const cMemPct = cMemTotal > 0 ? Math.round(cMemUsed/cMemTotal*1000)/10 : -1;  // -1表示不可用
     const hostUptime = os.uptime();
 
     res.json({
@@ -700,8 +548,8 @@ app.get('/api/docker/stats', async (req, res) => {
       stats: {
         container: {
           cpuPercent: containerCpuPct != null ? containerCpuPct.toFixed(1)+'%' : '-',
-          memPercent: cMemPct.toFixed(1)+'%',
-          memUsage:   `${formatBytes(cMemUsed)} / ${formatBytes(cMemTotal)}`,
+          memPercent: cMemPct >= 0 ? cMemPct.toFixed(1)+'%' : 'N/A',  // Fix #8: 内存不可用时显示N/A
+          memUsage:   cMemTotal > 0 ? `${formatBytes(cMemUsed)} / ${formatBytes(cMemTotal)}` : 'N/A',
           netIO,
           uptime:     fmtUptime(containerUptimeSec)
         },
@@ -737,18 +585,7 @@ app.get('/api/docker/system', async (req, res) => {
     const usedMem = totalMem - freeMem;
     const dockerVersion = await execAsync('docker version --format "{{.Server.Version}}" 2>/dev/null', 2000).catch(() => 'N/A');
 
-    let containerUptime = null;
-    try {
-      const stat1 = await execAsync('cat /proc/1/stat 2>/dev/null', 2000);
-      if (stat1) {
-        const tokens = stat1.slice(stat1.lastIndexOf(')') + 2).split(/\s+/);
-        const jiffies = parseInt(tokens[19], 10);
-        if (!isNaN(jiffies)) {
-          const hz = parseInt(await execAsync('getconf CLK_TCK 2>/dev/null || echo 100', 1000)) || 100;
-          containerUptime = Math.round(jiffies / hz);
-        }
-      }
-    } catch (_) {}
+    const containerUptime = await readContainerUptimeSec();
 
     res.json({
       success: true,
@@ -775,7 +612,7 @@ app.get('/api/docker/system', async (req, res) => {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 RTSP to FLV 服务运行在 http://0.0.0.0:${PORT}`);
   console.log(`💾 数据库路径: ${DB_PATH}`);
-  startMonitor();
+  streamMonitor.start(() => stmts.getAll.all());
 });
 
 process.on('uncaughtException', err => console.error('❌ 未捕获异常:', err));
@@ -783,19 +620,13 @@ process.on('unhandledRejection', reason => console.error('❌ 未处理拒绝:',
 
 function gracefulShutdown(signal) {
   console.log(`\n收到 ${signal}，正在关闭...`);
-  stopMonitor();
+  streamMonitor.shutdown();
   // Fix #5: 停止 CPU 采样器
   if (cpuSamplerTimer) { clearInterval(cpuSamplerTimer); cpuSamplerTimer = null; }
-  // Fix #2: 清理所有真实进程
-  for (const [id, entry] of activeProcesses) {
+  for (const entry of testStreamProcesses.values()) {
     try { entry.process?.kill('SIGTERM'); } catch (_) {}
   }
-  activeProcesses.clear();
-  // Fix #2: 清理所有待重试 timer
-  for (const [id, pending] of pendingRetries) {
-    if (pending.timer) clearTimeout(pending.timer);
-  }
-  pendingRetries.clear();
+  testStreamProcesses.clear();
   db.close();
   process.exit(0);
 }

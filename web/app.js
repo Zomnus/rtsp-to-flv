@@ -6,20 +6,28 @@ let flvPlayer    = null;
 let testStreamRunning = false;
 let allStreams   = [];   // 完整数据（含服务器返回的 running 状态）
 let MAX_GLOBAL_RETRIES = 3; // Fix #9: 默认值，由 /api/config 启动时同步
+let runningStreams = new Set();
 let currentPage  = 1;
-const PAGE_SIZE  = 10;
-// MAX_GLOBAL_RETRIES 在第 8 行声明
+let pageSize  = 3;
+const pendingOperations = new Set();
+let streamRefreshTimer = null;
+let streamSearchKeyword = '';
+let addPanelExpanded = false;
 
 // ─── 初始化 ────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   loadStreams();
   bindEvents();
   updateOutputUrl();
+  startStreamRefresh();
 });
 
 // ─── 事件绑定 ──────────────────────────────────────────────────────────────
 function bindEvents() {
   document.getElementById('addStreamForm').addEventListener('submit', handleAddStream);
+  document.getElementById('toggleAddPanel').addEventListener('click', toggleAddPanel);
+  document.getElementById('streamSearch').addEventListener('input', handleSearchInput);
+  document.getElementById('pageSizeInput').addEventListener('input', handlePageSizeInput);
 
   const streamNameInput = document.getElementById('streamName');
   ['input', 'change', 'paste', 'blur'].forEach(evt =>
@@ -47,39 +55,60 @@ function updateOutputUrl() {
 }
 
 // ─── 流列表加载 ─────────────────────────────────────────────────────────────
-async function loadStreams() {
+async function loadStreams(options = {}) {
+  const { silent = false } = options;
   try {
-    // Fix #9: 启动时同步后端配置（maxRetries 等），避免前端硬编码与后端不同步
-    const [configRes, streamsRes] = await Promise.all([
-      fetch(`${API_BASE}/api/config`),
-      fetch(`${API_BASE}/api/streams`)
-    ]);
-    if (configRes.ok) {
-      const cfg = await configRes.json();
-      if (cfg.success && cfg.config && cfg.config.maxRetries != null) {
-        MAX_GLOBAL_RETRIES = cfg.config.maxRetries;
-      }
-    }
-    const data = await streamsRes.json();
-    allStreams = data.streams || [];
-    // Fix #1: 用服务端 running 状态初始化 runningStreams，避免刷新后状态丢失
-    runningStreams = new Set(allStreams.filter(s => s.running).map(s => s.id));
-    renderStreamPage();
+    const checkedMap = new Map(allStreams.map(stream => [stream.id, !!stream._checked]));
+    // 并行请求，但允许单个请求失败
+    const configPromise = fetch(`${API_BASE}/api/config`)
+      .then(res => res.json())
+      .then(cfg => {
+        if (cfg.success && cfg.config && cfg.config.maxRetries != null) {
+          MAX_GLOBAL_RETRIES = cfg.config.maxRetries;
+        }
+      })
+      .catch(err => {
+        console.error('加载配置失败:', err);
+        // 配置加载失败不影响流列表加载
+      });
+
+    const streamsPromise = fetch(`${API_BASE}/api/streams`)
+      .then(res => res.json())
+      .then(data => {
+        allStreams = (data.streams || []).map(stream => ({
+          ...stream,
+          _checked: checkedMap.get(stream.id) || false
+        }));
+        // Fix #1: 用服务端 running 状态初始化 runningStreams，避免刷新后状态丢失
+        runningStreams = new Set(allStreams.filter(s => s.running).map(s => s.id));
+        renderStreamPage();
+      })
+      .catch(err => {
+        console.error('加载流列表失败:', err);
+        if (!silent) showError('无法连接到服务器');
+      });
+
+    await Promise.all([configPromise, streamsPromise]);
   } catch (error) {
-    console.error('加载流列表失败:', error);
-    showError('无法连接到服务器');
+    console.error('加载失败:', error);
+    if (!silent) showError('无法连接到服务器');
   }
 }
 
 // ─── 分页渲染 ───────────────────────────────────────────────────────────────
 function renderStreamPage() {
   const container = document.getElementById('streamList');
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const page  = allStreams.slice(start, start + PAGE_SIZE);
-  const totalPages = Math.max(1, Math.ceil(allStreams.length / PAGE_SIZE));
+  const visibleStreams = getVisibleStreams();
+  const totalPages = Math.max(1, Math.ceil(visibleStreams.length / pageSize));
+  currentPage = Math.min(currentPage, totalPages);
+  const start = (currentPage - 1) * pageSize;
+  const page  = visibleStreams.slice(start, start + pageSize);
+  renderStreamSummary();
 
-  if (allStreams.length === 0) {
-    container.innerHTML = '<p class="empty-tip">暂无配置的流，请添加</p>';
+  if (visibleStreams.length === 0) {
+    container.innerHTML = allStreams.length === 0
+      ? '<p class="empty-tip">暂无配置的流，请添加</p>'
+      : '<p class="empty-tip">没有匹配的流名称，请调整搜索条件</p>';
     renderPagination(0, totalPages);
     document.getElementById('selectActions').style.display = 'none';
     return;
@@ -88,31 +117,36 @@ function renderStreamPage() {
   document.getElementById('selectActions').style.display = 'flex';
 
   container.innerHTML = page.map(stream => {
-    // 计算状态：running=1 运行中，retry>0 重试中，retries=max 失败
-    const isRunning  = !!stream.running;
-    const isRetrying = !isRunning && stream.retries > 0 && stream.retries < MAX_GLOBAL_RETRIES;
-    const isFailed   = !isRunning && !isRetrying && stream.retries >= MAX_GLOBAL_RETRIES;
-    const statusClass = isRunning ? 'running' : (isRetrying ? 'retrying' : (isFailed ? 'failed' : 'stopped'));
-    const statusText  = isRunning ? '运行中' : (isRetrying ? `重试中(${stream.retries})` : (isFailed ? '失败' : '已停止'));
+    const status = getStreamStatus(stream);
+    const isPending = pendingOperations.has(stream.id);
     return `
-    <div class="stream-item" data-id="${stream.id}">
+    <div class="stream-item ${isPending ? 'is-pending' : ''}" data-id="${stream.id}">
       <div class="stream-check">
         <input type="checkbox" id="chk-${stream.id}" value="${stream.id}"
                onchange="onCheckChange()">
       </div>
+      <div class="stream-main">
       <div class="stream-info">
-        <h3>${escapeHtml(stream.name)}</h3>
-        <p>RTSP: ${escapeHtml(stream.rtspUrl)}</p>
-        <p>FLV: <a href="${escapeHtml(stream.outputUrl)}" target="_blank" class="flv-link">${escapeHtml(stream.outputUrl)}</a></p>
-        ${stream.lastError ? `<p class="stream-error">⚠️ ${escapeHtml(stream.lastError)}</p>` : ''}
+        <div class="stream-title-row">
+          <h3>${escapeHtml(stream.name)}</h3>
+        </div>
+        <div class="stream-meta-grid">
+          <p><span class="meta-label">RTSP</span><span>${escapeHtml(stream.rtspUrl)}</span></p>
+          <p><span class="meta-label">FLV</span><a href="${escapeHtml(stream.outputUrl)}" target="_blank" class="flv-link">${escapeHtml(stream.outputUrl)}</a></p>
+        </div>
+        ${stream.lastError ? `<p class="stream-error">${escapeHtml(stream.lastError)}</p>` : ''}
+      </div>
+      <div class="stream-state-panel">
+        <span class="status-badge ${status.className}" id="status-${stream.id}">${status.text}</span>
       </div>
       <div class="stream-actions">
-        <span class="status-badge ${statusClass}" id="status-${stream.id}">${statusText}</span>
-        <button class="btn btn-sm toggle-btn ${isRunning ? 'btn-danger' : 'btn-success'}"
+        <button class="btn btn-sm toggle-btn ${status.isRunning ? 'btn-danger status-live-btn' : 'btn-success status-start-btn'}"
                 id="toggle-${stream.id}"
-                onclick="toggleStream('${stream.id}')">${isRunning ? '关闭' : '启动'}</button>
-        <button class="btn btn-warning btn-sm" onclick="testStream('${stream.id}')">测试</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteStream('${stream.id}')">删除</button>
+                onclick="toggleStream('${stream.id}')"
+                ${isPending ? 'disabled' : ''}>${status.isRunning ? '停止' : '启动'}</button>
+        <button class="btn btn-warning btn-sm stream-test-btn" onclick="testStream('${stream.id}')" ${isPending ? 'disabled' : ''}>测试</button>
+        <button class="btn btn-danger btn-sm btn-ghost-danger" onclick="deleteStream('${stream.id}')" ${isPending ? 'disabled' : ''}>删除</button>
+      </div>
       </div>
     </div>`;
   }).join('');
@@ -122,18 +156,39 @@ function renderStreamPage() {
   updateBatchButtons();
 }
 
+function renderStreamSummary() {
+  const summary = document.getElementById('streamSummary');
+  if (!summary) return;
+
+  const counts = allStreams.reduce((acc, stream) => {
+    const status = getStreamStatus(stream);
+    acc.total += 1;
+    acc[status.key] += 1;
+    return acc;
+  }, { total: 0, running: 0, retrying: 0, failed: 0, stopped: 0 });
+
+  summary.innerHTML = `
+    <div class="summary-pill"><strong>${counts.total}</strong><span>总流数</span></div>
+    <div class="summary-pill running"><strong>${counts.running}</strong><span>运行中</span></div>
+    <div class="summary-pill retrying"><strong>${counts.retrying}</strong><span>重试中</span></div>
+    <div class="summary-pill failed"><strong>${counts.failed}</strong><span>失败</span></div>
+    <div class="summary-pill stopped"><strong>${counts.stopped}</strong><span>已停止</span></div>
+  `;
+}
+
 function renderPagination(totalPages) {
   const footer = document.getElementById('paginationFooter');
   if (!footer) return;
 
-  if (allStreams.length === 0) {
+  const visibleStreams = getVisibleStreams();
+  if (visibleStreams.length === 0) {
     footer.innerHTML = '';
     return;
   }
 
-  const total = allStreams.length;
-  const start = (currentPage - 1) * PAGE_SIZE + 1;
-  const end   = Math.min(currentPage * PAGE_SIZE, total);
+  const total = visibleStreams.length;
+  const start = (currentPage - 1) * pageSize + 1;
+  const end   = Math.min(currentPage * pageSize, total);
 
   let pages = '';
   for (let i = 1; i <= totalPages; i++) {
@@ -154,9 +209,32 @@ function renderPagination(totalPages) {
 }
 
 function goPage(n) {
-  const totalPages = Math.max(1, Math.ceil(allStreams.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(getVisibleStreams().length / pageSize));
   currentPage = Math.max(1, Math.min(n, totalPages));
   renderStreamPage();
+}
+
+function handleSearchInput(event) {
+  streamSearchKeyword = event.target.value.trim().toLowerCase();
+  currentPage = 1;
+  renderStreamPage();
+}
+
+function handlePageSizeInput(event) {
+  const next = Math.max(1, Math.min(50, parseInt(event.target.value, 10) || 3));
+  pageSize = next;
+  event.target.value = String(next);
+  currentPage = 1;
+  renderStreamPage();
+}
+
+function toggleAddPanel() {
+  addPanelExpanded = !addPanelExpanded;
+  const form = document.getElementById('addStreamForm');
+  const toggle = document.getElementById('toggleAddPanel');
+  form.classList.toggle('collapsed', !addPanelExpanded);
+  toggle.textContent = addPanelExpanded ? '收起' : '展开';
+  toggle.setAttribute('aria-expanded', addPanelExpanded ? 'true' : 'false');
 }
 
 // ─── 复选框逻辑 ──────────────────────────────────────────────────────────────
@@ -169,9 +247,13 @@ function toggleSelectAll() {
   const checked = document.getElementById('selectAll').checked;
   allStreams.forEach(s => {
     const chk = document.getElementById(`chk-${s.id}`);
-    if (chk) chk.checked = checked;
+    if (chk) {
+      chk.checked = checked;
+      s._checked = checked;
+    }
   });
   updateBatchButtons();
+  updateSelectAllState();
 }
 
 function syncCheckboxes() {
@@ -185,14 +267,22 @@ function syncCheckboxes() {
 
 function updateSelectAllState() {
   // 收集当前页被选中的 id
-  const pageIds = allStreams.map(s => s.id);
-  const checked = pageIds.filter(id => {
-    const chk = document.getElementById(`chk-${id}`);
-    return chk && chk.checked;
+  const pageIds = [];
+  const checked = [];
+  // 只检查当前页的流的复选框
+  document.querySelectorAll('.stream-item input[type="checkbox"]').forEach(chk => {
+    const id = chk.value;
+    pageIds.push(id);
+    if (chk.checked) {
+      checked.push(id);
+    }
   });
   // 记录到 allStreams（翻页时保留）
   allStreams.forEach(s => {
-    s._checked = !!document.getElementById(`chk-${s.id}`)?.checked;
+    const chk = document.getElementById(`chk-${s.id}`);
+    if (chk) {
+      s._checked = chk.checked;
+    }
   });
   const selectAll = document.getElementById('selectAll');
   if (selectAll) {
@@ -202,10 +292,7 @@ function updateSelectAllState() {
 }
 
 function getSelectedIds() {
-  return allStreams.filter(s => {
-    const chk = document.getElementById(`chk-${s.id}`);
-    return chk && chk.checked;
-  }).map(s => s.id);
+  return getVisibleStreams().filter(s => s._checked).map(s => s.id);
 }
 
 function updateBatchButtons() {
@@ -213,45 +300,75 @@ function updateBatchButtons() {
   const hasSelection = ids.length > 0;
   document.getElementById('batchStart').disabled = !hasSelection;
   document.getElementById('batchStop').disabled   = !hasSelection;
+  const hint = document.getElementById('selectionHint');
+  if (hint) hint.textContent = hasSelection ? `已选择 ${ids.length} 个流` : '未选择任何流';
 }
 
 // ─── 批量操作 ───────────────────────────────────────────────────────────────
 async function batchStart() {
   const ids = getSelectedIds();
-  const body = ids.length > 0 ? JSON.stringify({ ids }) : '{}';
+  if (ids.length === 0) {
+    showToast('⚠️ 请先选择要启动的流', 'error');
+    return;
+  }
+  const selectedCount = ids.length;
   try {
+    setBatchPending(ids, true);
     const response = await fetch(`${API_BASE}/api/streams/batch/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body
+      body: JSON.stringify({ ids })
     });
     const result = await response.json();
     if (result.success) {
-      showToast(`✅ 已启动 ${result.started} 个流`, 'success');
-      loadStreams();
+      const skipped = selectedCount - result.started;
+      showSuccess(skipped > 0
+        ? `批量启动完成：启动 ${result.started} 个，跳过 ${skipped} 个`
+        : `批量启动完成：共启动 ${result.started} 个流`);
+      clearSelection();
+      await loadStreams({ silent: true });
     } else {
       showToast('⚠️ 启动失败: ' + (result.error || ''), 'error');
     }
-  } catch (e) { showToast('⚠️ 启动失败: ' + e.message, 'error'); }
+  } catch (e) {
+    showToast('⚠️ 启动失败: ' + e.message, 'error');
+  } finally {
+    setBatchPending(ids, false);
+  }
 }
 
 async function batchStop() {
   const ids = getSelectedIds();
-  const body = ids.length > 0 ? JSON.stringify({ ids }) : '{}';
+  if (ids.length === 0) {
+    showToast('⚠️ 请先选择要关闭的流', 'error');
+    return;
+  }
+  const selectedCount = ids.length;
   try {
+    setBatchPending(ids, true);
     const response = await fetch(`${API_BASE}/api/streams/batch/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body
+      body: JSON.stringify({ ids })
     });
     const result = await response.json();
     if (result.success) {
-      showToast(`✅ 已关闭 ${result.stopped} 个流`, 'success');
-      loadStreams();
+      const skipped = selectedCount - result.stopped;
+      if (result.stopped > 0) {
+        showSuccess(skipped > 0
+          ? `批量停止完成：停止 ${result.stopped} 个，跳过 ${skipped} 个`
+          : `批量停止完成：共停止 ${result.stopped} 个流`);
+      }
+      clearSelection();
+      await loadStreams({ silent: true });
     } else {
       showToast('⚠️ 关闭失败: ' + (result.error || ''), 'error');
     }
-  } catch (e) { showToast('⚠️ 关闭失败: ' + e.message, 'error'); }
+  } catch (e) {
+    showToast('⚠️ 关闭失败: ' + e.message, 'error');
+  } finally {
+    setBatchPending(ids, false);
+  }
 }
 
 // ─── 添加流 ─────────────────────────────────────────────────────────────────
@@ -262,6 +379,12 @@ async function handleAddStream(e) {
   const outputUrl = document.getElementById('outputUrl').value.trim();
 
   if (!name || !rtspUrl) { showError('请填写完整信息'); return; }
+
+  // 前端验证流名称唯一性
+  if (allStreams.some(stream => stream.name === name)) {
+    showError('流名称已存在');
+    return;
+  }
 
   try {
     const response = await fetch(`${API_BASE}/api/streams`, {
@@ -274,7 +397,7 @@ async function handleAddStream(e) {
       showSuccess('流配置已保存');
       document.getElementById('addStreamForm').reset();
       document.getElementById('outputUrl').value = '';
-      loadStreams();
+      loadStreams({ silent: true });
     } else {
       showError(result.error || '保存失败');
     }
@@ -284,10 +407,10 @@ async function handleAddStream(e) {
 }
 
 // ─── 流启停 ─────────────────────────────────────────────────────────────────
-let runningStreams = new Set();
 
 async function toggleStream(id) {
-  if (runningStreams.has(id)) {
+  const stream = allStreams.find(item => item.id === id);
+  if (stream?.running) {
     await stopStream(id);
   } else {
     await startStream(id);
@@ -295,7 +418,9 @@ async function toggleStream(id) {
 }
 
 async function startStream(id) {
+  if (pendingOperations.has(id)) return;
   try {
+    setItemPending(id, true);
     const response = await fetch(`${API_BASE}/api/streams/${id}/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' }
@@ -304,30 +429,39 @@ async function startStream(id) {
     const result = await response.json();
     if (result.success) {
       runningStreams.add(id);
-      showSuccess('流已启动: ' + result.playUrl);
+      applyStreamPatch(id, { running: 1, retries: 0, lastError: null });
       updateToggleButton(id, true);
-      checkStreamStatus(id);
+      if (!result.alreadyRunning) {
+        showSuccess('流已启动');
+      }
+      await checkStreamStatus(id);
     } else {
       showError(result.error || '启动失败');
     }
   } catch (error) {
     showError('启动失败: ' + error.message);
+  } finally {
+    setItemPending(id, false);
   }
 }
 
 async function stopStream(id) {
+  if (pendingOperations.has(id)) return;
   try {
+    setItemPending(id, true);
     const response = await fetch(`${API_BASE}/api/streams/${id}/stop`, { method: 'POST' });
     const result = await response.json();
     if (result.success) {
       runningStreams.delete(id);
-      showSuccess('流已停止');
+      applyStreamPatch(id, { running: 0, retries: 0, lastError: null });
       updateToggleButton(id, false);
     } else {
       showError(result.error || '停止失败');
     }
   } catch (error) {
     showError('停止失败: ' + error.message);
+  } finally {
+    setItemPending(id, false);
   }
 }
 
@@ -335,9 +469,9 @@ function updateToggleButton(id, isRunning) {
   const btn    = document.getElementById(`toggle-${id}`);
   const badge  = document.getElementById(`status-${id}`);
   if (btn) {
-    btn.textContent = isRunning ? '关闭' : '启动';
-    btn.className   = isRunning ? 'btn btn-danger btn-sm toggle-btn'
-                                : 'btn btn-success btn-sm toggle-btn';
+    btn.textContent = isRunning ? '停止' : '启动';
+    btn.className   = isRunning ? 'btn btn-danger btn-sm toggle-btn status-live-btn'
+                                : 'btn btn-success btn-sm toggle-btn status-start-btn';
   }
   if (badge) {
     badge.textContent = isRunning ? '运行中' : '已停止';
@@ -347,14 +481,18 @@ function updateToggleButton(id, isRunning) {
 
 // ─── 删除流（无确认框）───────────────────────────────────────────────────────
 async function deleteStream(id) {
+  if (pendingOperations.has(id)) return;
   try {
+    setItemPending(id, true);
     const response = await fetch(`${API_BASE}/api/streams/${id}`, { method: 'DELETE' });
     const result = await response.json();
     if (result.success) {
       // 从 allStreams 移除
       allStreams = allStreams.filter(s => s.id !== id);
+      // 从 runningStreams 移除
+      runningStreams.delete(id);
       // 重新计算当前页
-      const totalPages = Math.max(1, Math.ceil(allStreams.length / PAGE_SIZE));
+      const totalPages = Math.max(1, Math.ceil(getVisibleStreams().length / pageSize));
       if (currentPage > totalPages) currentPage = totalPages;
       renderStreamPage();
     } else {
@@ -362,6 +500,8 @@ async function deleteStream(id) {
     }
   } catch (error) {
     showError('删除失败: ' + error.message);
+  } finally {
+    setItemPending(id, false);
   }
 }
 
@@ -370,24 +510,29 @@ async function checkStreamStatus(id) {
   try {
     const response = await fetch(`${API_BASE}/api/streams/${id}/status`);
     const result  = await response.json();
+    const stream = allStreams.find(s => s.id === id);
+    if (!stream) return;
+
+    applyStreamPatch(id, {
+      running: result.running ? 1 : 0,
+      retries: result.retries || 0,
+      lastError: result.lastError || null
+    });
+
     const badge   = document.getElementById(`status-${id}`);
     if (badge) {
-      badge.className = result.running ? 'status-badge running' : 'status-badge stopped';
-      badge.textContent = result.running ? '运行中'
-        : (result.retries > 0 ? `重连中(${result.retries})` : '已停止');
+      const status = getStreamStatus(allStreams.find(s => s.id === id));
+      badge.className = `status-badge ${status.className}`;
+      badge.textContent = status.text;
     }
 
     const toggleBtn = document.getElementById(`toggle-${id}`);
     if (toggleBtn) {
-      toggleBtn.textContent = result.running ? '关闭' : '启动';
+      toggleBtn.textContent = result.running ? '停止' : '启动';
       toggleBtn.className = result.running
-        ? 'btn btn-danger btn-sm toggle-btn'
-        : 'btn btn-success btn-sm toggle-btn';
+        ? 'btn btn-danger btn-sm toggle-btn status-live-btn'
+        : 'btn btn-success btn-sm toggle-btn status-start-btn';
     }
-
-    // 同步 allStreams（保持页面刷新后状态不丢失的关键）
-    const stream = allStreams.find(s => s.id === id);
-    if (stream) stream.running = result.running ? 1 : 0;
 
     if (result.running) runningStreams.add(id);
     else runningStreams.delete(id);
@@ -480,13 +625,12 @@ async function generateTestStream() {
       const res = await r.json();
       if (res.success) {
         testStreamRunning = false;
-        btn.textContent = '📺 生成测试流';
+        btn.textContent = '生成测试流';
         btn.className   = 'btn btn-info';
-        showSuccess('测试流已停止');
       }
     } catch (e) { showError('停止失败: ' + e.message); }
   } else {
-    btn.textContent = '⏳ 启动中...';
+    btn.textContent = '启动中...';
     btn.disabled    = true;
     try {
       const r = await fetch(`${API_BASE}/api/test-stream/start`, {
@@ -498,18 +642,18 @@ async function generateTestStream() {
       btn.disabled = false;
       if (res.success) {
         testStreamRunning = true;
-        btn.textContent = '⏹️ 停止测试流';
+        btn.textContent = '停止测试流';
         btn.className   = 'btn btn-warning';
         document.getElementById('testUrl').value = res.playUrl;
         showSuccess(res.message);
         setTimeout(startTestPlay, 3000);
       } else {
-        btn.textContent = '📺 生成测试流';
+        btn.textContent = '生成测试流';
         showError(res.error || '启动失败');
       }
     } catch (e) {
       btn.disabled    = false;
-      btn.textContent = '📺 生成测试流';
+      btn.textContent = '生成测试流';
       showError('启动失败: ' + e.message);
     }
   }
@@ -571,7 +715,7 @@ function initMonitor() {
     if (document.hidden) {
       stopMonitor();
     } else {
-      updateDockerStats();
+      // Fix #6: 标签页重新激活时恢复监控
       startMonitor();
     }
   });
@@ -579,11 +723,19 @@ function initMonitor() {
 
 function startMonitor() {
   if (monitorTimer) return;
+  updateDockerStats();
   monitorTimer = setInterval(updateDockerStats, 3000);
 }
 
 function stopMonitor() {
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
+}
+
+function startStreamRefresh() {
+  if (streamRefreshTimer) return;
+  streamRefreshTimer = setInterval(() => {
+    if (!document.hidden) loadStreams({ silent: true });
+  }, 4000);
 }
 
 async function updateDockerStats() {
@@ -669,10 +821,52 @@ function showError(msg) {
 
 // 成功提示（非阻塞）
 function showSuccess(msg) {
-  showToast('✅ ' + msg, 'success');
+  if (msg) showToast('✅ ' + msg, 'success');
 }
 
 // ─── 工具函数 ────────────────────────────────────────────────────────────────
+function getStreamStatus(stream) {
+  const isRunning = !!stream?.running;
+  const retries = stream?.retries || 0;
+  const isRetrying = !isRunning && retries > 0 && retries < MAX_GLOBAL_RETRIES;
+  const isFailed = !isRunning && retries >= MAX_GLOBAL_RETRIES && !!stream?.lastError;
+
+  if (isRunning) return { key: 'running', className: 'running', text: '运行中', isRunning: true };
+  if (isRetrying) return { key: 'retrying', className: 'retrying', text: `重试中(${retries})`, isRunning: false };
+  if (isFailed) return { key: 'failed', className: 'failed', text: '失败', isRunning: false };
+  return { key: 'stopped', className: 'stopped', text: '已停止', isRunning: false };
+}
+
+function applyStreamPatch(id, patch) {
+  const stream = allStreams.find(item => item.id === id);
+  if (stream) Object.assign(stream, patch);
+  renderStreamSummary();
+}
+
+function getVisibleStreams() {
+  if (!streamSearchKeyword) return allStreams;
+  return allStreams.filter(stream => stream.name.toLowerCase().includes(streamSearchKeyword));
+}
+
+function setItemPending(id, pending) {
+  if (pending) pendingOperations.add(id);
+  else pendingOperations.delete(id);
+  renderStreamPage();
+}
+
+function setBatchPending(ids, pending) {
+  ids.forEach(id => {
+    if (pending) pendingOperations.add(id);
+    else pendingOperations.delete(id);
+  });
+  renderStreamPage();
+}
+
+function clearSelection() {
+  allStreams.forEach(stream => { stream._checked = false; });
+  updateBatchButtons();
+}
+
 function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;

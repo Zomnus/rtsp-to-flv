@@ -1,0 +1,15 @@
+{
+  "name": "rtsp-to-flv-server",
+  "version": "2.0.0",
+  "description": "RTSP to FLV stream converter server with SQLite storage and Docker monitoring",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^9.4.3",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "node-media-server": "^2.6.2"
+  }
+}
